@@ -1,15 +1,16 @@
 """
 Telegram Reputation Bot
 Система репутации для групповой беседы
-Рейтинг от -10 до +10
+Рейтинг от -15 до +15
 """
 
 import os
 import math
+import re
 from pathlib import Path
 import logging
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from typing import Optional
 
 from telegram import Update, ChatMemberAdministrator, ChatMemberOwner
@@ -30,13 +31,40 @@ if not owner_setting.isascii() or not owner_setting.isdecimal() or int(owner_set
     raise SystemExit("В Railway Variables задайте OWNER_ID — ваш числовой Telegram ID.")
 OWNER_ID = int(owner_setting)
 
-DB_PATH = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or ".") / "reputation.db"
-MIN_RATING = -10.0
-MAX_RATING = 10.0
+from contextvars import ContextVar
+from functools import wraps, lru_cache
+
+CHAT_DIR = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or ".") / "chat_ratings"
+_active_path = ContextVar("chat_db_path")  # No fallback to the old global database.
+
+@lru_cache(maxsize=2048)
+def prepare_chat(chat_id):
+    CHAT_DIR.mkdir(parents=True, exist_ok=True)
+    path = CHAT_DIR / f"{int(chat_id)}.sqlite3"
+    init_db(path)
+    return path
+
+def in_group_db(handler):
+    @wraps(handler)
+    async def wrapped(update, context):
+        chat = update.effective_chat
+        if not chat or chat.type not in ("group", "supergroup"):
+            if update.message and update.message.text and update.message.text.startswith("/"):
+                await update.message.reply_text("Отправь эту команду в нужной группе: у каждой беседы свой рейтинг.")
+            return
+        tok = _active_path.set(prepare_chat(chat.id))
+        try:
+            return await handler(update, context)
+        finally:
+            _active_path.reset(tok)
+    return wrapped
+
+MIN_RATING = -15.0
+MAX_RATING = 15.0
 
 # ==================== БАЗА ДАННЫХ ====================
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
+def init_db(path):
+    conn = sqlite3.connect(path)
     c = conn.cursor()
     c.execute("""
         CREATE TABLE IF NOT EXISTS users (
@@ -59,12 +87,19 @@ def init_db():
             timestamp TEXT
         )
     """)
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS auto_seen(chat INTEGER,msg INTEGER, PRIMARY KEY(chat,msg));
+        CREATE TABLE IF NOT EXISTS auto_day(chat INTEGER,uid INTEGER,day TEXT,n INTEGER DEFAULT 0,compliment INTEGER DEFAULT 0,PRIMARY KEY(chat,uid,day));
+        CREATE TABLE IF NOT EXISTS sw_events(chat INTEGER,uid INTEGER,ts INTEGER,n INTEGER);
+        CREATE INDEX IF NOT EXISTS sw_index ON sw_events(chat,uid,ts);
+        CREATE TABLE IF NOT EXISTS sw_lock(chat INTEGER,uid INTEGER,ts INTEGER,PRIMARY KEY(chat,uid));
+    """)
     conn.commit()
     conn.close()
 
 
 def get_or_create_user(user_id: int, username: Optional[str], first_name: Optional[str]):
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_active_path.get())
     c = conn.cursor()
     c.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
     row = c.fetchone()
@@ -85,7 +120,7 @@ def get_or_create_user(user_id: int, username: Optional[str], first_name: Option
 
 
 def get_rating(user_id: int) -> float:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_active_path.get())
     c = conn.cursor()
     c.execute("SELECT rating FROM users WHERE user_id = ?", (user_id,))
     row = c.fetchone()
@@ -94,7 +129,7 @@ def get_rating(user_id: int) -> float:
 
 
 def update_rating(user_id: int, delta: float, reason: str, by_user_id: int, by_username: str):
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_active_path.get())
     c = conn.cursor()
     c.execute("SELECT rating FROM users WHERE user_id = ?", (user_id,))
     row = c.fetchone()
@@ -103,7 +138,7 @@ def update_rating(user_id: int, delta: float, reason: str, by_user_id: int, by_u
     c.execute("UPDATE users SET rating = ? WHERE user_id = ?", (new_rating, user_id))
     c.execute(
         "INSERT INTO history (user_id, delta, reason, by_user_id, by_username, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-        (user_id, delta, reason, by_user_id, by_username, datetime.now().isoformat())
+        (user_id, new_rating-current, reason, by_user_id, by_username, datetime.now().isoformat())
     )
     conn.commit()
     conn.close()
@@ -111,7 +146,7 @@ def update_rating(user_id: int, delta: float, reason: str, by_user_id: int, by_u
 
 
 def get_top(limit: int = 15):
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_active_path.get())
     c = conn.cursor()
     c.execute("SELECT user_id, username, first_name, rating FROM users ORDER BY rating DESC LIMIT ?", (limit,))
     rows = c.fetchall()
@@ -120,7 +155,7 @@ def get_top(limit: int = 15):
 
 
 def get_history(user_id: int, limit: int = 10):
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_active_path.get())
     c = conn.cursor()
     c.execute(
         "SELECT delta, reason, by_username, timestamp FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?",
@@ -133,7 +168,7 @@ def get_history(user_id: int, limit: int = 10):
 
 def reset_daily_activity_if_needed(user_id: int):
     today = date.today().isoformat()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_active_path.get())
     c = conn.cursor()
     c.execute("SELECT last_activity_date, activity_points_today FROM users WHERE user_id = ?", (user_id,))
     row = c.fetchone()
@@ -153,7 +188,7 @@ def reset_daily_activity_if_needed(user_id: int):
 def add_activity_point(user_id: int, amount: float = 0.5):
     activity = reset_daily_activity_if_needed(user_id)
     if activity + amount <= 0.5:  # лимит +0.5 в день
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(_active_path.get())
         c = conn.cursor()
         c.execute(
             "UPDATE users SET activity_points_today = activity_points_today + ? WHERE user_id = ?",
@@ -190,7 +225,7 @@ def find_user_by_mention(text: str, message) -> Optional[tuple]:
             if part.startswith("@"):
                 username = part[1:].lower()
                 # Ищем в базе
-                conn = sqlite3.connect(DB_PATH)
+                conn = sqlite3.connect(_active_path.get())
                 c = conn.cursor()
                 c.execute("SELECT user_id, username, first_name FROM users WHERE lower(username) = ?", (username,))
                 row = c.fetchone()
@@ -215,6 +250,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+@in_group_db
 async def plus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("Только администраторы могут начислять баллы вручную.")
@@ -255,10 +291,11 @@ async def plus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"✅ {display} получил(а) +{amount} балл(а).\n"
         f"Причина: {reason}\n"
-        f"Текущий рейтинг: {new_rating:.1f}/10"
+        f"Текущий рейтинг: {new_rating:.1f}/15"
     )
 
 
+@in_group_db
 async def minus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("Только администраторы могут снимать баллы вручную.")
@@ -299,10 +336,11 @@ async def minus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"❌ {display} получил(а) штраф −{amount} балл(а).\n"
         f"Причина: {reason}\n"
-        f"Текущий рейтинг: {new_rating:.1f}/10"
+        f"Текущий рейтинг: {new_rating:.1f}/15"
     )
 
 
+@in_group_db
 async def rating_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         target = find_user_by_mention(" ".join(context.args), update.message)
@@ -317,9 +355,10 @@ async def rating_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     get_or_create_user(user_id, username, first_name)
     rating = get_rating(user_id)
     display = f"@{username}" if username else first_name
-    await update.message.reply_text(f"📊 Рейтинг {display}: {rating:.1f}/10")
+    await update.message.reply_text(f"📊 Рейтинг {display}: {rating:.1f}/15")
 
 
+@in_group_db
 async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = get_top(15)
     if not rows:
@@ -336,6 +375,7 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 
+@in_group_db
 async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         target_id = update.effective_user.id
@@ -370,61 +410,76 @@ SPECIAL_PENALTIES = {
 }
 
 
+# Словари: целые слова и фразы, без учёта регистра, ё = е.
+GOOD = {'спасибо', 'благодарю', 'пожалуйста', 'извини', 'извините'}
+BAD = {'идиот', 'идиотка', 'хам', 'хамка', 'тупица'}
+COMPLIMENTS = {'ты молодец', 'ты умница', 'ты красавчик', 'ты прекрасна', 'ты прекрасен', 'ты потрясающая', 'ты потрясающий', 'отличная работа'}
+SWEARS = {'блядь','блять','бля','хуй','хуя','хуем','нахуй','пизда','пиздец','пиздеть','ебать','ебаный','ебаная','заебал','заебала','ебануться'}
+
+
+def automatic(m, special=None):
+    g,u=m.chat_id,m.from_user.id
+    ts=int(m.date.timestamp()); day=m.date.astimezone(timezone.utc).date().isoformat()
+    tokens=re.findall(r'\w+',m.text.casefold().replace('ё','е'))
+    phrase=' '+' '.join(tokens)+' '; words=set(tokens)
+    notes=[]
+    c=sqlite3.connect(_active_path.get())
+    try:
+        with c:
+            if not c.execute('INSERT OR IGNORE INTO auto_seen VALUES(?,?)',(g,m.message_id)).rowcount:return []
+            def register(uid,name,first):
+                c.execute('INSERT INTO users(user_id,username,first_name) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name',(uid,name or '',first or ''))
+            def change(uid,display,delta,reason):
+                old=c.execute('SELECT rating FROM users WHERE user_id=?',(uid,)).fetchone()[0];new=max(MIN_RATING,min(MAX_RATING,old+delta))
+                if new==old:return
+                c.execute('UPDATE users SET rating=? WHERE user_id=?',(new,uid));c.execute('INSERT INTO history(user_id,delta,reason,by_user_id,by_username,timestamp) VALUES(?,?,?,?,?,?)',(uid,new-old,reason,u,'система',m.date.isoformat()))
+                notes.append(f'{display}: {new-old:+g} ({reason}) → {new:g}/15')
+            display=format_user(m.from_user);register(u,m.from_user.username,m.from_user.first_name)
+            if special:
+                (uid,name,first),reason=special;register(uid,name,first);change(uid,'@'+name if name else first,-1,reason)
+            key=(g,u,day);c.execute('INSERT INTO auto_day(chat,uid,day,n) VALUES(?,?,?,1) ON CONFLICT(chat,uid,day) DO UPDATE SET n=n+1',key)
+            n,used=c.execute('SELECT n,compliment FROM auto_day WHERE chat=? AND uid=? AND day=?',key).fetchone()
+            if n==61:change(u,display,1,'61 сообщение за день')
+            foul=sum(w in SWEARS for w in tokens)
+            if foul:
+                c.execute('DELETE FROM sw_events WHERE chat=? AND uid=? AND ts<=?',(g,u,ts-18000));c.execute('INSERT INTO sw_events VALUES(?,?,?,?)',(g,u,ts,foul));count=c.execute('SELECT SUM(n) FROM sw_events WHERE chat=? AND uid=? AND ts>? AND ts<=?',(g,u,ts-18000,ts)).fetchone()[0];last=c.execute('SELECT ts FROM sw_lock WHERE chat=? AND uid=?',(g,u)).fetchone()
+                if count>10 and (not last or ts-last[0]>=18000):
+                    change(u,display,-3,'более 10 матов за 5 часов');c.execute('INSERT OR REPLACE INTO sw_lock VALUES(?,?,?)',(g,u,ts))
+            if words & BAD:change(u,display,-0.5,'плохие слова')
+            elif not foul and not special:
+                if any(' '+v+' ' in phrase for v in COMPLIMENTS):
+                    if not used:
+                        change(u,display,5,'комплимент');c.execute('UPDATE auto_day SET compliment=1 WHERE chat=? AND uid=? AND day=?',key)
+                elif words & GOOD:change(u,display,0.5,'хорошие слова')
+            lastday=c.execute('SELECT last_activity_date FROM users WHERE user_id=?',(u,)).fetchone()[0]
+            if not special and lastday!=day:
+                change(u,display,0.5,'активность');c.execute('UPDATE users SET last_activity_date=?,activity_points_today=0.5 WHERE user_id=?',(day,u))
+    finally:c.close()
+    return notes
+
+
+@in_group_db
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.text:
-        return
-    if not update.message.from_user or update.message.from_user.is_bot:
-        return
-
-    if update.message.sender_chat or update.effective_chat.type not in ("group", "supergroup"):
-        return
-
-    user = update.message.from_user
-    get_or_create_user(user.id, user.username, user.first_name)
-
-    text = update.message.text.lower()
-
-    # 1. Автоматические штрафы по ключевым фразам
-    for phrase, penalty in SPECIAL_PENALTIES.items():
-        if user.id == OWNER_ID and not update.message.sender_chat and phrase in text:
-            # Ищем, кому адресовано
-            target = None
-            if update.message.reply_to_message and update.message.reply_to_message.from_user:
-                u = update.message.reply_to_message.from_user
-                target = (u.id, u.username, u.first_name)
-            elif "@" in update.message.text:
-                target = find_user_by_mention(update.message.text, update.message)
-
-            if target:
-                uid, uname, fname = target
-                get_or_create_user(uid, uname, fname)
-                new_r = update_rating(
-                    uid, -penalty, phrase,
-                    user.id, user.username or user.first_name
-                )
-                display = f"@{uname}" if uname else fname
-                await update.message.reply_text(
-                    f"🔥 {display} {phrase}. Штраф −{penalty:.0f} балл. Текущий рейтинг: {new_r:.1f}/10"
-                )
-                return
-
-    # 2. Активность (лимит +0.5 в день)
-    if add_activity_point(user.id, 0.5):
-        new_r = update_rating(
-            user.id, 0.5, "активность в беседе",
-            user.id, "система"
-        )
-        # Можно не спамить сообщением каждый раз, а только раз в день
-        # await update.message.reply_text(f"+0.5 за активность. Рейтинг: {new_r:.1f}")
+    m=update.message
+    if not m or not m.text or not m.from_user or m.from_user.is_bot or m.sender_chat or m.chat.type not in ('group','supergroup'):return
+    special=None
+    if m.from_user.id==OWNER_ID:
+        for phrase in SPECIAL_PENALTIES:
+            if phrase in m.text.lower():
+                target=find_user_by_mention(m.text,m)
+                if target:special=(target,phrase)
+                break
+    notes=automatic(m,special)
+    if notes:await m.reply_text('📊 '+ '\n'.join(notes))
 
 
 async def post_init(application: Application):
-    init_db()
+    CHAT_DIR.mkdir(parents=True, exist_ok=True)
     logging.info("База данных инициализирована")
 
 
 def reset_scores(owner_name):
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_active_path.get())
     try:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -434,13 +489,14 @@ def reset_scores(owner_name):
         conn.close()
 
 
+@in_group_db
 async def reset_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from time import monotonic
     if update.effective_user.id != OWNER_ID or update.message.sender_chat:
         return
     if not context.args:
         context.chat_data["reset_until"] = monotonic() + 60
-        await update.message.reply_text("Обнулить весь рейтинг этого бота? История сохранится. Для подтверждения отправь /reset_all да в течение минуты.")
+        await update.message.reply_text("Обнулить рейтинг только этой беседы? История сохранится. Для подтверждения отправь /reset_all да в течение минуты.")
         return
     if [arg.lower() for arg in context.args] != ["да"] or context.chat_data.pop("reset_until", 0) < monotonic():
         await update.message.reply_text("Баллы не изменены. Для начала отправь /reset_all.")
@@ -475,7 +531,7 @@ def main():
     application.add_handler(CommandHandler("history", history_command, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
 
     # Обработка всех текстовых сообщений в группах
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND, handle_message))
 
     logging.info("Подключение к Telegram…")
     application.run_polling(allowed_updates=["message"])
