@@ -423,6 +423,32 @@ async def post_init(application: Application):
     logging.info("База данных инициализирована")
 
 
+def reset_scores(owner_name):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO history (user_id, delta, reason, by_user_id, by_username, timestamp) SELECT user_id, -rating, ?, ?, ?, ? FROM users WHERE rating != 0", ("Обнуление рейтинга", OWNER_ID, owner_name, datetime.now().isoformat()))
+            return conn.execute("UPDATE users SET rating = 0 WHERE rating != 0").rowcount
+    finally:
+        conn.close()
+
+
+async def reset_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from time import monotonic
+    if update.effective_user.id != OWNER_ID or update.message.sender_chat:
+        return
+    if not context.args:
+        context.chat_data["reset_until"] = monotonic() + 60
+        await update.message.reply_text("Обнулить весь рейтинг этого бота? История сохранится. Для подтверждения отправь /reset_all да в течение минуты.")
+        return
+    if [arg.lower() for arg in context.args] != ["да"] or context.chat_data.pop("reset_until", 0) < monotonic():
+        await update.message.reply_text("Баллы не изменены. Для начала отправь /reset_all.")
+        return
+    count = reset_scores(update.effective_user.username or update.effective_user.first_name)
+    await update.message.reply_text(f"Готово. Обнулены ненулевые рейтинги: {count}. История сохранена.")
+
+
 def main():
     logging.basicConfig(
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -439,6 +465,7 @@ def main():
         .build()
     )
 
+    application.add_handler(CommandHandler("reset_all", reset_all, filters=filters.User(user_id=OWNER_ID) & filters.ChatType.GROUPS & ~filters.SenderChat.ALL))
     application.add_handler(CommandHandler("start", start, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
     application.add_handler(CommandHandler("help", start, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
     application.add_handler(CommandHandler("plus", plus_command, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
