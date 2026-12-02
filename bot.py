@@ -24,9 +24,11 @@ from telegram.ext import (
 # ==================== КОНФИГУРАЦИЯ ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()  # Получите у @BotFather
 
-# Админы, которые могут использовать /plus и /minus без ограничений
-# Можно оставить пустым — тогда любой участник может
-ADMIN_IDS = set()  # например: {123456789, 987654321}
+# Permanent Telegram user ID, not a changeable username.
+owner_setting = os.getenv("OWNER_ID", "").strip()
+if not owner_setting.isascii() or not owner_setting.isdecimal() or int(owner_setting) <= 0:
+    raise SystemExit("В Railway Variables задайте OWNER_ID — ваш числовой Telegram ID.")
+OWNER_ID = int(owner_setting)
 
 DB_PATH = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or ".") / "reputation.db"
 MIN_RATING = -10.0
@@ -165,7 +167,7 @@ def add_activity_point(user_id: int, amount: float = 0.5):
 
 # ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
 def is_admin(user_id: int) -> bool:
-    return not ADMIN_IDS or user_id in ADMIN_IDS
+    return user_id == OWNER_ID
 
 
 def format_user(user) -> str:
@@ -374,6 +376,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.from_user or update.message.from_user.is_bot:
         return
 
+    if update.message.sender_chat or update.effective_chat.type not in ("group", "supergroup"):
+        return
+
     user = update.message.from_user
     get_or_create_user(user.id, user.username, user.first_name)
 
@@ -381,7 +386,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # 1. Автоматические штрафы по ключевым фразам
     for phrase, penalty in SPECIAL_PENALTIES.items():
-        if phrase in text:
+        if user.id == OWNER_ID and not update.message.sender_chat and phrase in text:
             # Ищем, кому адресовано
             target = None
             if update.message.reply_to_message and update.message.reply_to_message.from_user:
@@ -434,13 +439,13 @@ def main():
         .build()
     )
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", start))
-    application.add_handler(CommandHandler("plus", plus_command))
-    application.add_handler(CommandHandler("minus", minus_command))
-    application.add_handler(CommandHandler("rating", rating_command))
-    application.add_handler(CommandHandler("top", top_command))
-    application.add_handler(CommandHandler("history", history_command))
+    application.add_handler(CommandHandler("start", start, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
+    application.add_handler(CommandHandler("help", start, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
+    application.add_handler(CommandHandler("plus", plus_command, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
+    application.add_handler(CommandHandler("minus", minus_command, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
+    application.add_handler(CommandHandler("rating", rating_command, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
+    application.add_handler(CommandHandler("top", top_command, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
+    application.add_handler(CommandHandler("history", history_command, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
 
     # Обработка всех текстовых сообщений в группах
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
