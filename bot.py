@@ -89,6 +89,7 @@ def init_db(path):
     """)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS auto_seen(chat INTEGER,msg INTEGER, PRIMARY KEY(chat,msg));
+        CREATE TABLE IF NOT EXISTS good_daily(chat INTEGER, uid INTEGER, day TEXT, PRIMARY KEY(chat,uid,day));
         CREATE TABLE IF NOT EXISTS auto_day(chat INTEGER,uid INTEGER,day TEXT,n INTEGER DEFAULT 0,compliment INTEGER DEFAULT 0,PRIMARY KEY(chat,uid,day));
         CREATE TABLE IF NOT EXISTS sw_events(chat INTEGER,uid INTEGER,ts INTEGER,n INTEGER);
         CREATE INDEX IF NOT EXISTS sw_index ON sw_events(chat,uid,ts);
@@ -450,10 +451,9 @@ def automatic(m, special=None):
                 if any(' '+v+' ' in phrase for v in COMPLIMENTS):
                     if not used:
                         change(u,display,5,'комплимент');c.execute('UPDATE auto_day SET compliment=1 WHERE chat=? AND uid=? AND day=?',key)
-                elif words & GOOD:change(u,display,0.5,'хорошие слова')
-            lastday=c.execute('SELECT last_activity_date FROM users WHERE user_id=?',(u,)).fetchone()[0]
-            if not special and lastday!=day:
-                change(u,display,0.5,'активность');c.execute('UPDATE users SET last_activity_date=?,activity_points_today=0.5 WHERE user_id=?',(day,u))
+                elif words & GOOD:
+                    if c.execute('INSERT OR IGNORE INTO good_daily VALUES(?,?,?)',key).rowcount:
+                        change(u,display,3,'хорошие слова — дневной бонус')
     finally:c.close()
     return notes
 
