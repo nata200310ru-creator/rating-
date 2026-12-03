@@ -239,7 +239,7 @@ def find_user_by_mention(text: str, message) -> Optional[tuple]:
 # ==================== ОБРАБОТЧИКИ ====================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Привет! Я бот репутации беседы. Версия: audio-2.\n\n"
+        "Привет! Я бот репутации беседы. Версия: broadcast-2.\n\n"
         "Команды:\n"
         "/plus @user 1 причина — начислить баллы\n"
         "/minus @user 0.5 причина — снять баллы\n"
@@ -532,20 +532,30 @@ async def remember_group(update, ctx):
             conn.execute('INSERT INTO rooms VALUES(?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title WHERE title!=excluded.title', (chat.id, chat.title or 'Без названия'))
 
 
-def audio_menu(key, rooms, page):
-    def btn(text, action):
-        return InlineKeyboardButton(text, callback_data=f'aud:{key}:{action}')
-    rows = [[btn(f'{name[:36]} · {gid}', f's{gid}')] for gid,name in rooms[page*8:page*8+8]]
-    nav = []
-    if page: nav.append(btn('←', f'p{page-1}'))
-    if (page+1)*8<len(rooms): nav.append(btn('→', f'p{page+1}'))
-    if nav: rows.append(nav)
-    return InlineKeyboardMarkup(rows+[[btn('Отмена','x')]])
-
 async def chat_id(update, ctx):
     await update.message.reply_text(f'ID этой беседы: {update.effective_chat.id}')
 
-async def choose_audio(update, ctx):
+async def register_link(update, ctx):
+    m = update.message
+    match = re.fullmatch(r'https://t\.me/c/([1-9][0-9]{0,12})/(?:[0-9]+/)?[0-9]+(?:\?[^\s]*)?', m.text.strip())
+    if not match:
+        await m.reply_text('Пришли ссылку на сообщение вида https://t.me/c/1234567890/42 отдельным сообщением.')
+        return
+    gid = int('-100' + match[1])
+    try:
+        room = await ctx.bot.get_chat(gid)
+        member = await ctx.bot.get_chat_member(gid, ctx.bot.id)
+    except TelegramError as exc:
+        await m.reply_text(f'Не удалось проверить беседу: {exc}. Убедись, что именно этот бот добавлен в группу.')
+        return
+    if room.type != 'supergroup' or member.status in ('left','kicked') or (member.status == 'restricted' and not member.is_member):
+        await m.reply_text('Беседа не добавлена: нужна супергруппа, в которой состоит бот.')
+        return
+    with closing(group_db()) as conn, conn:
+        conn.execute('INSERT OR REPLACE INTO rooms VALUES(?,?)', (gid, room.title or str(gid)))
+    await m.reply_text(f'В списке рассылки: {room.title} ({gid}).')
+
+async def broadcast_audio(update, ctx):
     m = update.message
     if m.chat.type!='private' or m.from_user.id!=OWNER_ID: return
     if m.voice: kind, media = 'voice', m.voice
@@ -557,40 +567,22 @@ async def choose_audio(update, ctx):
     with closing(group_db()) as conn:
         rooms = conn.execute('SELECT id,title FROM rooms ORDER BY title,id').fetchall()
     if not rooms:
-        await m.reply_text('Пока нет известных бесед. Отправь в нужной группе /chatid от своего аккаунта, затем пришли аудио снова.')
+        await m.reply_text('Пока нет известных бесед. Пришли сюда ссылку на сообщение группы вида https://t.me/c/1234567890/42, затем пришли аудио снова.')
         return
-    pending = ctx.user_data.setdefault('audio_outbox', {})
-    now = monotonic()
-    for old in list(pending):
-        if pending[old][0]<=now: del pending[old]
-    key = token_urlsafe(8)
-    pending[key] = (now+1800,kind,media.file_id,rooms)
-    await m.reply_text('В какую беседу отправить?', reply_markup=audio_menu(key,rooms,0))
-
-async def audio_click(update, ctx):
-    q = update.callback_query
-    if q.from_user.id!=OWNER_ID or not q.message or q.message.chat.id!=OWNER_ID:
-        await q.answer('Нет доступа'); return
-    _,key,action = q.data.split(':',2)
-    pending = ctx.user_data.get('audio_outbox',{}); item = pending.get(key)
-    if not item or item[0]<=monotonic():
-        pending.pop(key,None); await q.answer('Выбор устарел. Пришли аудио ещё раз.',show_alert=True);return
-    _,kind,file_id,rooms = item
-    await q.answer()
-    if action.startswith('p'):
-        await q.edit_message_reply_markup(reply_markup=audio_menu(key,rooms,int(action[1:])));return
-    pending.pop(key,None)  # consume before sending; repeated clicks cannot resend
-    if action=='x': await q.edit_message_text('Отменено.');return
-    gid = int(action[1:]); names=dict(rooms)
-    if gid not in names: return
-    try:
-        if kind=='voice': await ctx.bot.send_voice(chat_id=gid,voice=file_id)
-        elif kind=='document': await ctx.bot.send_document(chat_id=gid,document=file_id)
-        else: await ctx.bot.send_audio(chat_id=gid,audio=file_id)
-    except TelegramError:
-        await q.edit_message_text('Доставка не подтверждена. Проверь беседу и разрешение бота отправлять аудио.');return
-    await q.edit_message_text('Отправлено: '+names[gid])
-
+    sent = 0
+    failed = []
+    send = getattr(ctx.bot, 'send_' + kind)
+    for gid, title in rooms:
+        try:
+            await send(chat_id=gid, **{kind: media.file_id})
+        except TelegramError as exc:
+            failed.append(f'{title}: {exc}')
+        else:
+            sent += 1
+    summary = f'Доставлено: {sent} из {len(rooms)}.'
+    if failed:
+        summary += '\nДоставка не подтверждена:\n' + '\n'.join(failed)
+    await m.reply_text(summary[:3500])
 
 async def report_error(update, ctx):
     logging.getLogger(__name__).error('Ошибка обработки сообщения', exc_info=ctx.error)
@@ -617,9 +609,9 @@ def main():
     application.add_error_handler(report_error)
     application.add_handler(MessageHandler(filters.ChatType.GROUPS, remember_group), group=-1)
     application.add_handler(ChatMemberHandler(remember_group, ChatMemberHandler.MY_CHAT_MEMBER), group=-1)
-    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.User(user_id=OWNER_ID) & ~filters.TEXT, choose_audio))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.User(user_id=OWNER_ID) & filters.Regex(r'^\s*https://t\.me/c/'), register_link))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.User(user_id=OWNER_ID) & ~filters.TEXT, broadcast_audio))
     application.add_handler(CommandHandler('chatid', chat_id, filters=filters.ChatType.GROUPS & filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
-    application.add_handler(CallbackQueryHandler(audio_click, pattern=r'^aud:[A-Za-z0-9_-]+:(?:x|p[0-9]+|s-[0-9]+)$'))
     application.add_handler(CommandHandler("reset_all", reset_all, filters=filters.User(user_id=OWNER_ID) & filters.ChatType.GROUPS & ~filters.SenderChat.ALL))
     application.add_handler(CommandHandler("start", start, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
     application.add_handler(CommandHandler("help", start, filters=filters.User(user_id=OWNER_ID) & ~filters.SenderChat.ALL))
